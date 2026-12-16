@@ -1,0 +1,17 @@
+idf_component_register(
+    SRCS
+        "main.cpp"
+        "tkey_display.cpp"
+    INCLUDE_DIRS
+        "."
+        "../../apt_factory/components/apt_ctrl/include"
+    REQUIRES
+        driver
+        esp_wifi
+        esp_event
+        esp_netif
+        esp_timer
+        nvs_flash
+        lvgl
+        freertos
+)
