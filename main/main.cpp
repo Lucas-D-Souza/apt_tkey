@@ -35,12 +35,15 @@ constexpr gpio_num_t kPinKeyBl = GPIO_NUM_9;
 constexpr const char *kNvsNs = "tkey_cfg";
 constexpr uint8_t kBcastMac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 
-constexpr int64_t kLinkTimeoutUs = 4000000LL;  // 4 s sem telemetria -> busca canal
-constexpr int64_t kDimTimeoutUs  = 25000000LL; // 25 s ocioso -> apaga visor
+constexpr int64_t kLinkTimeoutUs  = 4000000LL;  // 4 s sem telemetria -> busca canal
+constexpr int64_t kDimTimeoutUs   = 25000000LL; // 25 s ocioso -> apaga visor e LEDs
+constexpr int64_t kFastScanDurUs  = 15000000LL; // 15 s de busca rapida antes do standby economico
+constexpr int64_t kRepeatDelayUs  = 380000LL;   // Inicio do auto-repeat no modo SSH
+constexpr int64_t kRepeatRateUs   = 65000LL;    // Velocidade do auto-repeat (~15 Hz)
 
 // Mapas de teclas [col][row] (0 = tecla especial)
 constexpr char kBaseMap[kCols][kRows] = {
-    {'q', 'w',  0,  'a',  0,  ' ',  0 }, // col 0: [2]=SYM, [4]=ALT, [6]=MIC
+    {'q', 'w',  0,  'a',  0,  ' ',  0 }, // col 0: [2]=SYM, [4]=ALT, [6]=MIC (CTRL no SSH)
     {'e', 's', 'd', 'p', 'x', 'z',  0 }, // col 1: [6]=LSHIFT
     {'r', 'g', 't',  0,  'v', 'c', 'f'}, // col 2: [3]=RSHIFT
     {'u', 'h', 'y',  0,  'b', 'n', 'j'}, // col 3: [3]=ENTER
@@ -79,7 +82,7 @@ std::atomic<bool>    s_ui_dirty{true};
 uint8_t s_new_watch_mac[6] = {};
 uint8_t s_new_watch_ch     = APT_CTRL_DEFAULT_CHANNEL;
 uint8_t s_watch_batt       = 255;
-uint8_t s_watch_mode       = APT_WATCH_MODE_EMU;
+uint8_t s_watch_mode       = 0;
 bool    s_watch_paused     = false;
 char    s_watch_tag[8]     = "";
 
@@ -194,6 +197,7 @@ void init_espnow(void)
     esp_wifi_set_mode(WIFI_MODE_STA);
     esp_wifi_start();
     esp_wifi_set_ps(WIFI_PS_NONE);
+    esp_wifi_set_max_tx_power(44); // 11 dBm: reduz aquecimento mantendo alcance amplo
 
     set_radio_channel(s_watch.valid ? s_watch.channel : APT_CTRL_DEFAULT_CHANNEL);
 
@@ -259,6 +263,22 @@ void send_key_bytes(const uint8_t *bytes, uint8_t len)
     esp_now_send(s_watch.mac, reinterpret_cast<const uint8_t *>(&pkt), sizeof(pkt));
 }
 
+inline void send_key_str(const char *s)
+{
+    send_key_bytes(reinterpret_cast<const uint8_t *>(s), static_cast<uint8_t>(strlen(s)));
+}
+
+inline void send_key_byte(uint8_t b)
+{
+    send_key_bytes(&b, 1);
+}
+
+inline void set_key_backlight(bool on)
+{
+    // GPIO9 no T-Keyboard e ativo em nivel baixo (0 = LEDs acesos, 1 = apagados)
+    gpio_set_level(kPinKeyBl, on ? 0 : 1);
+}
+
 // ============================================================
 // MATRIZ DE TECLAS (VARREDURA OPEN-DRAIN SEM CURTO MULTI-KEY)
 // ============================================================
@@ -269,7 +289,7 @@ void init_matrix_gpio(void)
     bl_cfg.pin_bit_mask = (1ULL << kPinKeyBl);
     bl_cfg.mode         = GPIO_MODE_OUTPUT;
     gpio_config(&bl_cfg);
-    gpio_set_level(kPinKeyBl, s_key_bl_on ? 1 : 0);
+    set_key_backlight(s_key_bl_on);
 
     for (int c = 0; c < kCols; c++) {
         gpio_reset_pin(kColPins[c]);
@@ -329,44 +349,74 @@ uint16_t build_gamepad_mask(const bool k[kCols][kRows])
     return m;
 }
 
-void handle_keyboard_press(int c, int r, bool shift, bool sym, bool alt)
+bool handle_keyboard_press(int c, int r, bool shift, bool sym, bool alt, bool ctrl)
 {
-    // Teclas especiais
-    if (c == 3 && r == 3) { // ENTER
-        uint8_t b = '\r';
-        send_key_bytes(&b, 1);
-        return;
-    }
-    if (c == 4 && r == 3) { // BACKSPACE
-        uint8_t b = 0x7F;
-        send_key_bytes(&b, 1);
-        return;
+    // ENTER
+    if (c == 3 && r == 3) {
+        send_key_byte('\r');
+        return true;
     }
 
-    // Atalhos VT100 com ALT no modo SSH
+    // BACKSPACE (ALT + BKSP = DEL)
+    if (c == 4 && r == 3) {
+        if (alt) send_key_str("\x1b[3~");
+        else     send_key_byte(0x7F);
+        return true;
+    }
+
+    // Camada CTRL real (MIC): Ctrl+A..Z e Ctrl+Space
+    if (ctrl) {
+        if (c == 0 && r == 5) { send_key_byte(0x00); return true; } // Ctrl+Space
+        char base = kBaseMap[c][r];
+        if (base >= 'a' && base <= 'z') {
+            send_key_byte(static_cast<uint8_t>(base - 'a' + 1));
+            return true;
+        }
+        return false;
+    }
+
+    // Camada ALT: navegacao VT100 + simbolos de shell que faltam no teclado fisico
     if (alt) {
-        if (c == 0 && r == 1) { send_key_bytes(reinterpret_cast<const uint8_t *>("\x1b[A"), 3); return; } // Up
-        if (c == 1 && r == 1) { send_key_bytes(reinterpret_cast<const uint8_t *>("\x1b[B"), 3); return; } // Down
-        if (c == 0 && r == 3) { send_key_bytes(reinterpret_cast<const uint8_t *>("\x1b[D"), 3); return; } // Left
-        if (c == 1 && r == 2) { send_key_bytes(reinterpret_cast<const uint8_t *>("\x1b[C"), 3); return; } // Right
-        if (c == 0 && r == 0) { uint8_t b = 0x1B; send_key_bytes(&b, 1); return; } // ALT+Q = ESC
-        if (c == 1 && r == 0) { uint8_t b = '\t'; send_key_bytes(&b, 1); return; } // ALT+E = TAB
-        if (c == 2 && r == 5) { uint8_t b = 0x03; send_key_bytes(&b, 1); return; } // ALT+C = Ctrl+C
-        if (c == 1 && r == 5) { uint8_t b = 0x1A; send_key_bytes(&b, 1); return; } // ALT+Z = Ctrl+Z
-        if (c == 4 && r == 1) { uint8_t b = 0x0C; send_key_bytes(&b, 1); return; } // ALT+L = Ctrl+L
-        return;
+        if (c == 0 && r == 1) { send_key_str("\x1b[A");  return true; } // W -> Up
+        if (c == 1 && r == 1) { send_key_str("\x1b[B");  return true; } // S -> Down
+        if (c == 0 && r == 3) { send_key_str("\x1b[D");  return true; } // A -> Left
+        if (c == 1 && r == 2) { send_key_str("\x1b[C");  return true; } // D -> Right
+        if (c == 0 && r == 0) { send_key_byte(0x1B);     return true; } // Q -> ESC
+        if (c == 1 && r == 0) { send_key_byte('\t');     return true; } // E -> TAB
+        if (c == 0 && r == 5) { send_key_byte('\t');     return true; } // Space -> TAB
+        if (c == 3 && r == 1) { send_key_str("\x1b[H");  return true; } // H -> HOME
+        if (c == 3 && r == 5) { send_key_str("\x1b[F");  return true; } // N -> END
+        if (c == 3 && r == 0) { send_key_str("\x1b[5~"); return true; } // U -> PgUp
+        if (c == 4 && r == 0) { send_key_str("\x1b[6~"); return true; } // O -> PgDn
+
+        if (c == 4 && r == 1) { send_key_byte('|');  return true; } // L -> |
+        if (c == 4 && r == 2) { send_key_byte('~');  return true; } // I -> ~
+        if (c == 4 && r == 6) { send_key_byte('\\'); return true; } // K -> '\'
+        if (c == 2 && r == 1) { send_key_byte('=');  return true; } // G -> =
+        if (c == 1 && r == 5) { send_key_byte('<');  return true; } // Z -> <
+        if (c == 1 && r == 4) { send_key_byte('>');  return true; } // X -> >
+        if (c == 2 && r == 5) { send_key_byte('[');  return true; } // C -> [
+        if (c == 2 && r == 4) { send_key_byte(']');  return true; } // V -> ]
+        if (c == 2 && r == 2) { send_key_byte('{');  return true; } // T -> {
+        if (c == 3 && r == 2) { send_key_byte('}');  return true; } // Y -> }
+        if (c == 2 && r == 0) { send_key_byte('`');  return true; } // R -> `
+        if (c == 2 && r == 6) { send_key_byte('&');  return true; } // F -> &
+        if (c == 3 && r == 6) { send_key_byte('%');  return true; } // J -> %
+        if (c == 4 && r == 4) { send_key_byte('^');  return true; } // $ -> ^
+        return false;
     }
 
+    // Camada SYM (numeros 0-9 e simbolos impressos) ou base (letras)
     char ch = sym ? kSymMap[c][r] : kBaseMap[c][r];
-    if (ch == 0) return;
+    if (ch == 0) return false;
     if (shift && !sym && ch >= 'a' && ch <= 'z') {
         ch = static_cast<char>(ch - 'a' + 'A');
     }
-    uint8_t b = static_cast<uint8_t>(ch);
-    send_key_bytes(&b, 1);
+    send_key_byte(static_cast<uint8_t>(ch));
+    return true;
 }
 
-void refresh_status_bar(bool shift, bool sym, bool alt)
+void refresh_status_bar(bool shift, bool sym, bool alt, bool ctrl)
 {
     int64_t now_us = esp_timer_get_time();
     bool pairing   = (now_us <= s_pair_until_us.load(std::memory_order_relaxed));
@@ -405,9 +455,10 @@ void refresh_status_bar(bool shift, bool sym, bool alt)
             snprintf(link_buf, sizeof(link_buf), "%s %s",
                      wtag[0] ? wtag : "WATCH", wpaused ? "PAUSA" : "OK");
             v.link_hex = 0x4ADE80;
-            if (s_mode == KeyMode::KEYBOARD && (shift || sym || alt)) {
-                snprintf(right_buf, sizeof(right_buf), "%s%s%s",
-                         shift ? "SH " : "", sym ? "SY " : "", alt ? "AL" : "");
+            if (s_mode == KeyMode::KEYBOARD && (ctrl || alt || sym || shift)) {
+                snprintf(right_buf, sizeof(right_buf), "%s%s%s%s",
+                         ctrl ? "CTRL " : "", alt ? "ALT " : "",
+                         sym ? "SYM " : "", shift ? "SHF" : "");
             } else if (wbatt <= 100) {
                 snprintf(right_buf, sizeof(right_buf), "REL:%u%%  CH:%u",
                          (unsigned)wbatt, (unsigned)s_cur_ch);
@@ -442,9 +493,21 @@ extern "C" void app_main(void)
     int64_t  last_scan_us    = 0;
     int64_t  last_act_us     = esp_timer_get_time();
     bool     disp_dimmed     = false;
-    bool     prev_mods[3]    = {false, false, false};
+    bool     radio_low_pwr   = false;
+    uint8_t  last_watch_mode = 0;
 
-    refresh_status_bar(false, false, false);
+    // Estado de modificadores one-shot (toque curto) no modo SSH
+    bool os_shift = false, os_sym = false, os_alt = false, os_ctrl = false;
+    bool used_shift = false, used_sym = false, used_alt = false, used_ctrl = false;
+    bool prev_shift = false, prev_sym = false, prev_alt = false, prev_ctrl = false;
+    bool mic_as_zero = false;
+    bool prev_mods[4] = {false, false, false, false};
+
+    // Estado de auto-repeat no modo SSH
+    int     rep_c = -1, rep_r = -1;
+    int64_t rep_next_us = 0;
+
+    refresh_status_bar(false, false, false, false);
 
     while (true) {
         int64_t now_us = esp_timer_get_time();
@@ -462,14 +525,30 @@ extern "C" void app_main(void)
             s_ui_dirty.store(true);
         }
 
+        // 1b. Troca automatica PAD <-> SSH conforme o app aberto no relogio
+        uint8_t cur_watch_mode = 0;
+        portENTER_CRITICAL(&s_mux);
+        cur_watch_mode = s_watch_mode;
+        portEXIT_CRITICAL(&s_mux);
+        if (cur_watch_mode != 0 && cur_watch_mode != last_watch_mode) {
+            last_watch_mode = cur_watch_mode;
+            KeyMode desired = (cur_watch_mode == APT_WATCH_MODE_SSH)
+                            ? KeyMode::KEYBOARD
+                            : KeyMode::GAMEPAD;
+            if (desired != s_mode) {
+                s_mode = desired;
+                if (s_mode == KeyMode::KEYBOARD) send_gamepad(0);
+                os_shift = os_sym = os_alt = os_ctrl = false;
+                rep_c = rep_r = -1;
+                last_pad = 0xFFFF;
+                s_ui_dirty.store(true);
+            }
+        }
+
         // 2. Varre matriz fisica (~125 Hz = 8 ms)
         scan_matrix(cur);
 
-        bool sym   = cur[0][2];
-        bool alt   = cur[0][4];
-        bool shift = cur[1][6] || cur[2][3];
         bool any_change = false;
-
         for (int c = 0; c < kCols; c++) {
             for (int r = 0; r < kRows; r++) {
                 if (cur[c][r] != prev[c][r]) any_change = true;
@@ -480,70 +559,153 @@ extern "C" void app_main(void)
             last_act_us = now_us;
             if (disp_dimmed) {
                 tkey_disp::set_backlight(65);
+                set_key_backlight(s_key_bl_on);
                 disp_dimmed = false;
             }
         } else if (!disp_dimmed && (now_us - last_act_us) > kDimTimeoutUs) {
             tkey_disp::set_backlight(0);
+            set_key_backlight(false);
             disp_dimmed = true;
         }
 
-        // 3. Atalhos globais do sistema (ALT + tecla na borda de subida)
+        bool sym_phys   = cur[0][2];
+        bool alt_phys   = cur[0][4];
+        bool shift_phys = cur[1][6] || cur[2][3];
+
+        // No modo SSH, MIC ([0][6]) digita '0' se SYM estiver ativo; caso contrario e CTRL
+        if (cur[0][6] && !prev[0][6]) {
+            mic_as_zero = (s_mode == KeyMode::KEYBOARD) && (sym_phys || os_sym);
+        } else if (!cur[0][6]) {
+            mic_as_zero = false;
+        }
+        bool ctrl_phys = (s_mode == KeyMode::KEYBOARD) && cur[0][6] && !mic_as_zero;
+
+        // 3. Atalhos globais do sistema (ALT segurado + tecla)
         bool consumed_hotkey = false;
-        if (alt) {
+        if (alt_phys) {
             if (cur[4][5] && !prev[4][5]) { // ALT + M: alterna PAD <-> SSH
                 s_mode = (s_mode == KeyMode::GAMEPAD) ? KeyMode::KEYBOARD : KeyMode::GAMEPAD;
                 if (s_mode == KeyMode::KEYBOARD) send_gamepad(0);
+                os_shift = os_sym = os_alt = os_ctrl = false;
+                used_alt = true;
+                rep_c = rep_r = -1;
                 last_pad = 0xFFFF;
                 s_ui_dirty.store(true);
                 consumed_hotkey = true;
             } else if (cur[1][3] && !prev[1][3]) { // ALT + P: pareamento 15 s
                 s_pair_until_us.store(now_us + 15000000LL);
                 set_radio_channel(APT_CTRL_DEFAULT_CHANNEL);
+                os_shift = os_sym = os_alt = os_ctrl = false;
+                used_alt = true;
+                rep_c = rep_r = -1;
                 s_ui_dirty.store(true);
                 consumed_hotkey = true;
             } else if (cur[3][4] && !prev[3][4]) { // ALT + B: luz das teclas
                 s_key_bl_on = !s_key_bl_on;
-                gpio_set_level(kPinKeyBl, s_key_bl_on ? 1 : 0);
+                set_key_backlight(s_key_bl_on);
+                used_alt = true;
                 s_ui_dirty.store(true);
                 consumed_hotkey = true;
             }
         }
 
-        // 4. Transmissao conforme modo ativo
-        bool pairing = (now_us <= s_pair_until_us.load(std::memory_order_relaxed));
+        // Controle de link e modo economico do radio quando desconectado
+        int64_t last_rx = s_last_rx_us.load(std::memory_order_relaxed);
+        bool pairing    = (now_us <= s_pair_until_us.load(std::memory_order_relaxed));
+        bool linked     = s_watch.valid && last_rx > 0 && (now_us - last_rx) < kLinkTimeoutUs;
+        bool want_low_pwr = !pairing && !linked && ((now_us - last_act_us) > kFastScanDurUs);
+        if (want_low_pwr != radio_low_pwr) {
+            radio_low_pwr = want_low_pwr;
+            esp_wifi_set_ps(radio_low_pwr ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE);
+        }
+
+        // 4. Transmissao conforme modo ativo (somente com link ativo para evitar aquecimento)
         if (!pairing && !consumed_hotkey && s_watch.valid) {
             if (s_mode == KeyMode::GAMEPAD) {
-                uint16_t pad = alt ? 0 : build_gamepad_mask(cur);
-                if (pad != last_pad || (now_us - last_pad_tx_us) >= 150000LL) {
-                    send_gamepad(pad);
-                    last_pad       = pad;
-                    last_pad_tx_us = now_us;
+                if (linked) {
+                    uint16_t pad = alt_phys ? 0 : build_gamepad_mask(cur);
+                    if (pad != last_pad || (now_us - last_pad_tx_us) >= 150000LL) {
+                        send_gamepad(pad);
+                        last_pad       = pad;
+                        last_pad_tx_us = now_us;
+                    }
                 }
             } else {
+                // Reseta flags de "modificador usado" na borda de subida
+                if (shift_phys && !prev_shift) used_shift = false;
+                if (sym_phys   && !prev_sym)   used_sym   = false;
+                if (alt_phys   && !prev_alt)   used_alt   = false;
+                if (ctrl_phys  && !prev_ctrl)  used_ctrl  = false;
+
+                bool eff_shift = shift_phys || os_shift;
+                bool eff_sym   = sym_phys   || os_sym;
+                bool eff_alt   = alt_phys   || os_alt;
+                bool eff_ctrl  = ctrl_phys  || os_ctrl;
+
                 for (int c = 0; c < kCols; c++) {
                     for (int r = 0; r < kRows; r++) {
                         if (cur[c][r] && !prev[c][r]) {
-                            // Ignora os proprios modificadores
+                            // Ignora os proprios modificadores (MIC so e ignorado quando age como CTRL)
                             if ((c == 0 && r == 2) || (c == 0 && r == 4) ||
-                                (c == 1 && r == 6) || (c == 2 && r == 3)) {
+                                (c == 1 && r == 6) || (c == 2 && r == 3) ||
+                                (c == 0 && r == 6 && !mic_as_zero)) {
                                 continue;
                             }
-                            handle_keyboard_press(c, r, shift, sym, alt);
+
+                            bool had_oneshot = (os_shift || os_sym || os_alt || os_ctrl);
+                            if (linked) {
+                                handle_keyboard_press(c, r, eff_shift, eff_sym, eff_alt, eff_ctrl);
+                            }
+
+                            if (shift_phys) used_shift = true;
+                            if (sym_phys)   used_sym   = true;
+                            if (alt_phys)   used_alt   = true;
+                            if (ctrl_phys)  used_ctrl  = true;
+
+                            // Consome one-shots apos a tecla digitada
+                            if (had_oneshot) {
+                                os_shift = os_sym = os_alt = os_ctrl = false;
+                                s_ui_dirty.store(true);
+                                rep_c = rep_r = -1;
+                            } else {
+                                rep_c = c;
+                                rep_r = r;
+                                rep_next_us = now_us + kRepeatDelayUs;
+                            }
                         }
                     }
                 }
-                // Heartbeat leve a cada 1s para manter o relogio ciente do link
-                if ((now_us - last_pad_tx_us) >= 1000000LL) {
+
+                // Auto-repeat enquanto a ultima tecla continuar pressionada (otimo p/ setas e Backspace)
+                if (rep_c >= 0 && rep_r >= 0) {
+                    if (!cur[rep_c][rep_r]) {
+                        rep_c = rep_r = -1;
+                    } else if (linked && now_us >= rep_next_us) {
+                        handle_keyboard_press(rep_c, rep_r, shift_phys, sym_phys, alt_phys, ctrl_phys);
+                        rep_next_us = now_us + kRepeatRateUs;
+                    }
+                }
+
+                // Toque curto (press + release sem outra tecla) alterna one-shot do modificador
+                if (!shift_phys && prev_shift && !used_shift) { os_shift = !os_shift; s_ui_dirty.store(true); }
+                if (!sym_phys   && prev_sym   && !used_sym)   { os_sym   = !os_sym;   s_ui_dirty.store(true); }
+                if (!alt_phys   && prev_alt   && !used_alt)   { os_alt   = !os_alt;   s_ui_dirty.store(true); }
+                if (!ctrl_phys  && prev_ctrl  && !used_ctrl)  { os_ctrl  = !os_ctrl;  s_ui_dirty.store(true); }
+
+                // Heartbeat leve a cada 1s somente com link ativo
+                if (linked && (now_us - last_pad_tx_us) >= 1000000LL) {
                     send_ping();
                     last_pad_tx_us = now_us;
                 }
             }
         }
 
-        // 5. Varredura de canais (pareamento ou reconexao automatica)
-        int64_t last_rx = s_last_rx_us.load(std::memory_order_relaxed);
-        bool linked = s_watch.valid && last_rx > 0 && (now_us - last_rx) < kLinkTimeoutUs;
+        prev_shift = shift_phys;
+        prev_sym   = sym_phys;
+        prev_alt   = alt_phys;
+        prev_ctrl  = ctrl_phys;
 
+        // 5. Varredura de canais (pareamento ou reconexao automatica com standby economico)
         if (pairing) {
             if ((now_us - last_scan_us) >= 120000LL) {
                 send_pair_req();
@@ -553,7 +715,8 @@ extern "C" void app_main(void)
                 s_ui_dirty.store(true);
             }
         } else if (s_watch.valid && !linked) {
-            if ((now_us - last_scan_us) >= 90000LL) {
+            int64_t scan_interval_us = radio_low_pwr ? 600000LL : 110000LL;
+            if ((now_us - last_scan_us) >= scan_interval_us) {
                 uint8_t next_ch = (s_cur_ch >= 13) ? 1 : static_cast<uint8_t>(s_cur_ch + 1);
                 set_radio_channel(next_ch);
                 send_ping();
@@ -563,16 +726,23 @@ extern "C" void app_main(void)
         }
 
         // 6. Atualiza a telinha 0.99" somente quando algo mudar
+        bool ui_shift = shift_phys || os_shift;
+        bool ui_sym   = sym_phys   || os_sym;
+        bool ui_alt   = alt_phys   || os_alt;
+        bool ui_ctrl  = ctrl_phys  || os_ctrl;
+
         if (s_mode == KeyMode::KEYBOARD &&
-            (shift != prev_mods[0] || sym != prev_mods[1] || alt != prev_mods[2])) {
-            prev_mods[0] = shift;
-            prev_mods[1] = sym;
-            prev_mods[2] = alt;
+            (ui_shift != prev_mods[0] || ui_sym != prev_mods[1] ||
+             ui_alt   != prev_mods[2] || ui_ctrl != prev_mods[3])) {
+            prev_mods[0] = ui_shift;
+            prev_mods[1] = ui_sym;
+            prev_mods[2] = ui_alt;
+            prev_mods[3] = ui_ctrl;
             s_ui_dirty.store(true);
         }
 
         if (s_ui_dirty.exchange(false)) {
-            refresh_status_bar(shift, sym, alt);
+            refresh_status_bar(ui_shift, ui_sym, ui_alt, ui_ctrl);
         } else {
             tkey_disp::tick();
         }
